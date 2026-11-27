@@ -23,6 +23,12 @@
 			}
 		]
 	},
+	"vars": {
+		"PAY_TO": "0x1e38a4aac60921BD31a6D0271B5ca2E5F8B024DC",
+		"NETWORK": "eip155:84532",
+		"USDC_ADDRESS": "0x036CbD53842c5426634e7929541eC2318f3dCF7e",
+		"PRICE_ATOMIC": "1000"
+	  },
 	"observability": {
 		"enabled": true
 	},
