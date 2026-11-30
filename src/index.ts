@@ -1,6 +1,12 @@
 import { DurableObject } from "cloudflare:workers";
 import { Hono } from "hono";
-import { buildPaymentRequired, encodeHeader } from "./paywall";
+import {
+	buildPaymentRequired,
+	encodeHeader,
+	decodeHeader,
+	matchesRequirements,
+  } from "./paywall";
+import { verifyPayment, settlePayment } from "./facilitator";
 
 /**
  * Welcome to Cloudflare Workers! This is your first Durable Objects application.
@@ -42,16 +48,67 @@ export class MyDurableObject extends DurableObject<Env> {
 
 const app = new Hono<{ Bindings: Env }>();
 
-app.get("/premium", (c) => {
-  const payment = c.req.header("payment-signature");
-
-  if (!payment) {
-    const terms = buildPaymentRequired(c.env, c.req.url);
-    return c.json(terms, 402, { "PAYMENT-REQUIRED": encodeHeader(terms) });
+// A 402 that re-sends the terms, with a reason the agent can log.
+function paymentRequired(terms: ReturnType<typeof buildPaymentRequired>, error?: string) {
+	const body = error ? { ...terms, error } : terms;
+	return new Response(JSON.stringify(body), {
+	  status: 402,
+	  headers: {
+		"content-type": "application/json",
+		"PAYMENT-REQUIRED": encodeHeader(body),
+	  },
+	});
   }
 
-  // Day 2: verify + settle with the facilitator, then serve the content.
-  return c.json({ error: "payment verification not implemented yet" }, 501);
-});
+  app.get("/premium", async (c) => {
+	const terms = buildPaymentRequired(c.env, c.req.url);
+	const offered = terms.accepts[0];
+
+	// 1. No payment yet: send the terms.
+	const header = c.req.header("payment-signature");
+	if (!header) return paymentRequired(terms);
+
+	// 2. Decode the payment. Garbage input is a client error (400), not a 402.
+	let payload: any;
+	try {
+	  payload = decodeHeader(header);
+	} catch {
+	  return c.json({ error: "malformed PAYMENT-SIGNATURE header" }, 400);
+	}
+
+	// 3. Never trust the client's copy of the terms.
+	if (!matchesRequirements(payload?.accepted, offered)) {
+	  return paymentRequired(terms, "payment does not match the offered terms");
+	}
+
+	try {
+	  // 4. Verify: signature, balance and terms, checked off-chain.
+	  const verified = await verifyPayment(c.env, payload, offered);
+	  if (!verified.isValid) {
+		return paymentRequired(terms, verified.invalidReason ?? "invalid payment");
+	  }
+
+	  // 5. Settle: the facilitator submits the transfer on-chain.
+	  const settled = await settlePayment(c.env, payload, offered);
+	  if (!settled.success) {
+		return paymentRequired(terms, settled.errorReason ?? "settlement failed");
+	  }
+
+	  // 6. Paid: serve the content, plus a receipt in PAYMENT-RESPONSE.
+	  return c.json(
+		{
+		  content: "This is the premium content. Thanks for paying!",
+		  payer: settled.payer,
+		  transaction: settled.transaction,
+		},
+		200,
+		{ "PAYMENT-RESPONSE": encodeHeader(settled) },
+	  );
+	} catch (err) {
+	  // Facilitator unreachable or broken: our problem, not the client's.
+	  console.error(err);
+	  return c.json({ error: "payment facilitator unavailable" }, 502);
+	}
+  });
 
 export default app;
