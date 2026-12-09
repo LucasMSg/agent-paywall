@@ -28,7 +28,8 @@
 		"NETWORK": "eip155:84532",
 		"USDC_ADDRESS": "0x036CbD53842c5426634e7929541eC2318f3dCF7e",
 		"PRICE_ATOMIC": "1000",
-		"FACILITATOR_URL": "https://x402.org/facilitator"
+		"FACILITATOR_URL": "https://x402.org/facilitator",
+		"TRUSTED_AGENT_DIRECTORIES": ["http://localhost:8788"]
 	  },
 	"observability": {
 		"enabled": true

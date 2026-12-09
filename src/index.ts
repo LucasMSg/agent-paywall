@@ -7,6 +7,7 @@ import {
 	matchesRequirements,
   } from "./paywall";
 import { verifyPayment, settlePayment } from "./facilitator";
+import { verifyBotAuth } from "./botauth";
 
 /**
  * Welcome to Cloudflare Workers! This is your first Durable Objects application.
@@ -61,6 +62,10 @@ function paymentRequired(terms: ReturnType<typeof buildPaymentRequired>, error?:
   }
 
   app.get("/premium", async (c) => {
+	// 0. Identity first: unknown agents don't even get the price.
+	const agent = await verifyBotAuth(c.req.raw, c.env.TRUSTED_AGENT_DIRECTORIES);
+	if (!agent.ok) return c.json({ error: agent.reason }, agent.status);
+
 	const terms = buildPaymentRequired(c.env, c.req.url);
 	const offered = terms.accepts[0];
 
