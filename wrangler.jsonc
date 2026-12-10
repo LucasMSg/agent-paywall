@@ -7,19 +7,21 @@
 	"name": "agent-paywall",
 	"main": "src/index.ts",
 	"compatibility_date": "2026-11-23",
+	"compatibility_flags": ["nodejs_compat"],
 	"migrations": [
 		{
 			"new_sqlite_classes": [
 				"MyDurableObject"
 			],
 			"tag": "v1"
-		}
+		},
+		{ "tag": "v2", "renamed_classes": [{ "from": "MyDurableObject", "to": "Meter" }] }
 	],
 	"durable_objects": {
 		"bindings": [
 			{
-				"class_name": "MyDurableObject",
-				"name": "MY_DURABLE_OBJECT"
+				"class_name": "Meter",
+				"name": "METER"
 			}
 		]
 	},
