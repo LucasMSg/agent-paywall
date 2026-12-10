@@ -1,0 +1,172 @@
+# agent-paywall
+
+**Pay-per-request access for AI agents, with verified agent identity. Each payment is charged at most once and served again on every retry.** Built on Cloudflare Workers and Durable Objects, using [x402](https://x402.org) payments (USDC on Base Sepolia) and [Web Bot Auth](https://datatracker.ietf.org/wg/webbotauth/about/) request signatures.
+
+> **Status:** testnet prototype, not production.
+
+<!-- TODO: 90-second demo GIF (agent/demo.ts) -->
+
+## The problem
+
+AI agents increasingly consume web content and APIs, but the payment and auth models of the web were built for humans with accounts and credit cards. A site that wants to charge agents per request needs to know **who** is paying, take the payment **without double-charging** when networks fail and agents retry, and keep an **auditable record** of what it charged.
+
+## What it does
+
+- **Returns `402 Payment Required`** with x402 v2 terms; the agent pays with a signed, gasless USDC authorization (EIP-3009), settled on-chain by a facilitator.
+- **Verifies agent identity** on every request with Web Bot Auth (HTTP Message Signatures, RFC 9421, Ed25519). Unsigned, expired, tampered or replayed requests are rejected before any payment logic runs.
+- **Binds the payment to the agent**: the agent's signature covers the `PAYMENT-SIGNATURE` header, so a captured payment cannot be moved onto another agent's request.
+- **Charges each payment at most once and serves it again on every retry** ([how, and what that does and doesn't guarantee](#at-most-once-charging-not-magic)): a Durable Object returns the stored receipt to a retry after a lost response, and concurrent retries wait for the first settlement instead of starting their own.
+- **Keeps a hash-chained ledger** of charges, tamper-evident against partial edits: an edited, deleted or reordered entry is detected by `/ledger/verify` (see [limitations](#limitations) for what it doesn't catch yet).
+
+## Architecture
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant A as Agent (agent/client.ts)
+    participant D as Agent key directory (Worker)
+    participant P as Paywall (Worker)
+    participant M as Meter (Durable Object)
+    participant F as x402 facilitator
+    participant C as USDC on Base Sepolia
+
+    A->>P: GET /premium (signed: Web Bot Auth)
+    P->>D: fetch public key (allowlisted directory)
+    P->>M: useNonce (replay check)
+    P-->>A: 402 + x402 terms (PAYMENT-REQUIRED)
+    Note over A: signs EIP-3009 authorization<br/>(off-chain, no gas)
+    A->>P: GET /premium + PAYMENT-SIGNATURE (covered by the Web Bot Auth signature)
+    P->>D: fetch public key
+    P->>M: useNonce, then pay(paymentKey, agent)
+    M->>F: /verify, /settle (only the first time)
+    F->>C: transferWithAuthorization (facilitator pays gas)
+    M->>M: store receipt + append ledger entry (one transaction)
+    P-->>A: 200 + content + PAYMENT-RESPONSE (receipt)
+```
+
+| Path | Role |
+|---|---|
+| `src/index.ts` | Paywall routes: `/premium`, `/ledger`, `/ledger/verify` |
+| `src/botauth.ts` | Web Bot Auth verification (strict parsing, freshness, coverage policy, allowlist, Web Crypto) |
+| `src/meter.ts` | `Meter` Durable Object: nonces, at-most-once payments, hash-chained ledger (SQLite) |
+| `src/paywall.ts`, `src/facilitator.ts` | x402 v2 terms, term matching, payment key, facilitator client |
+| `shared/httpsig.ts` | RFC 9421 signature base, shared by the signer (agent) and the verifier (Worker) |
+| `directory/` | The agent's key directory (`/.well-known/http-message-signatures-directory`) |
+| `agent/` | Key generation, request signing, paying client, demo and diagnostics |
+
+Header names follow the x402 v2 spelling (`PAYMENT-REQUIRED`, `PAYMENT-SIGNATURE`, `PAYMENT-RESPONSE`). HTTP header names are case-insensitive; inside `Signature-Input` the covered header appears as `"payment-signature"` because RFC 9421 requires lowercase component names.
+
+## Run it locally
+
+Requirements: Node 22+, a Base Sepolia wallet holding test USDC ([Circle faucet](https://faucet.circle.com)). No ETH is needed: the facilitator pays gas.
+
+**1. Keys and secrets**
+
+```bash
+npm install
+npx tsx agent/keygen.ts                 # prints AGENT_JWK=... for .env (agent identity key)
+echo "LEDGER_TOKEN=$(openssl rand -hex 32)" > .dev.vars
+```
+
+`.env` (never committed):
+```
+AGENT_PRIVATE_KEY=0x...      # agent's Base Sepolia wallet (pays)
+AGENT_JWK={...}              # agent's Ed25519 key (proves identity)
+API_URL=http://localhost:8787/premium
+DIRECTORY_URL=http://localhost:8788
+```
+
+**2. Paywall config (`wrangler.jsonc`, under `vars`)**
+
+```jsonc
+"PAY_TO": "0xSELLER_ADDRESS",
+"TRUSTED_AGENT_DIRECTORIES": ["http://localhost:8788"]
+```
+
+- `PAY_TO` must be a **different address from the agent's wallet**: self-payments are refused (`402 payer and payee are the same address`).
+- `TRUSTED_AGENT_DIRECTORIES` is the allowlist of key directories the paywall will fetch from. It is empty unless you set it, and it is matched **exactly** against the agent's `Signature-Agent` value, so it must equal `DIRECTORY_URL` (no trailing slash).
+
+**3. Agent key directory config (`directory/wrangler.jsonc`)**
+
+Print the agent's public key with `npx tsx --env-file=.env agent/show-public.ts`. It prints two lines: the public JWK, then its thumbprint (the `keyid` the agent signs with, useful for checking but not needed in config). Paste the JWK line as a JSON object (not a string) under `vars`:
+
+```jsonc
+{
+  "name": "agent-key-directory",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-11-23",
+  "vars": {
+    "AGENT_PUBLIC_JWK": { "crv": "Ed25519", "kty": "OKP", "x": "…" }
+  }
+}
+```
+
+Only the public fields (`crv`, `kty`, `x`) go here, never `d`.
+
+**4. Run**
+
+In three terminals:
+
+```bash
+npx wrangler dev                                                  # paywall on :8787
+npx wrangler dev --config directory/wrangler.jsonc --port 8788    # agent key directory
+npx tsx --env-file=.env agent/demo.ts                             # the agent
+```
+
+`demo.ts` shows the four guarantees in a row:
+```
+▶ Unsigned request                 401  request is not signed
+▶ Signed agent pays                200  replayed=false  tx=0x…
+▶ Retry with the same payment      200  replayed=true   tx=0x… (same transaction, no new charge)
+▶ Captured request replayed        401  replayed request (nonce already used)
+```
+
+Check the ledger (seller only): `curl -H "Authorization: Bearer $LEDGER_TOKEN" localhost:8787/ledger/verify`
+
+## Design decisions and trade-offs
+
+**Identity before payment.** Web Bot Auth is verified first, with the cheap checks (headers, parameters, freshness, coverage policy) before the network fetch of the agent's key. Unknown agents never see prices and never cost a facilitator call.
+
+**What the agent signs.** `@target-uri` (not just `@authority`, so a signature can't be reused on another path), `signature-agent` (so the key directory can't be swapped), and `PAYMENT-SIGNATURE` when present. The last one is the binding between identity and payment.
+
+**Two keys per agent, on purpose.** Ed25519 for identity, secp256k1 for the wallet. They have different jobs and lifecycles, and a leak of one does not compromise the other. The link between them is explicit: the identity signature covers the payment, and the Meter records `(keyid, payer)` for each charge.
+
+**Allowlisted key directories.** The paywall only fetches keys from configured directories, with a 2 s timeout. Fetching whatever URL a request names would be an SSRF vector; a dead or slow directory results in a 401, never a 500.
+
+**Replay protection and nonce retention.** Signatures are short-lived: the agent signs with a 60 s lifetime, and the verifier rejects anything expired, created more than 5 s in the future, or valid for more than 5 minutes. Each nonce is stored until its own signature's `expires` time, then dropped. Forgetting it is safe because from that moment the signature fails the freshness check anyway, so the nonce table never holds more than about 5 minutes of traffic. Nonces are only recorded after the signature verifies, so unsigned junk can't fill the table.
+
+**One Durable Object per seller as the single source of truth.** Workers run as many isolates worldwide, so "have I seen this nonce / payment?" needs one place to answer it. A Durable Object is single-threaded, which makes the check-then-write logic atomic without locks. Trade-off: one object per seller caps throughput per seller (fine here; sharding by agent or by payment-key prefix is the next step, with one hash chain per shard).
+
+**Payment key = (network, asset, payer, EIP-3009 nonce).** The chain guarantees this tuple is unique, so the same authorization always maps to the same key however the client encodes the header.
+
+<a id="at-most-once-charging-not-magic"></a>
+**At-most-once charging, not magic.** The chain's nonce check guarantees money moves at most once for a given authorization. The Meter makes that payment reusable by its owner: once it has settled, the agent can always get the content again by retrying with the same payment, and gets the stored receipt instead of a second charge. The receipt and the ledger entry are written in one SQLite transaction. The hard case is an ambiguous settlement: if the `/settle` call itself fails, the attempt stays `pending` and the agent is told to retry with the same payment rather than being refused.
+
+**Tamper-evident ledger.** Each entry's hash covers the previous hash and every field in a fixed order (SHA-256, computed synchronously inside the transaction), so editing, deleting or reordering an entry breaks the chain from that point on. Ledger routes require a seller bearer token, compared in constant time.
+
+**Never trust the client's copy of the terms.** The payload's `accepted` terms must match the server's own, field by field, and the server sends its own requirements to the facilitator. Self-payments (payer = payTo) are refused.
+
+## Debugging the payment path
+
+`agent/diagnose.ts` takes one real signed payment and tests each layer separately: payer balance and authorization nonce on-chain, a free `eth_call` simulation of `transferWithAuthorization`, then the facilitator's `/verify` (and `/settle` with `--settle`), with the Worker out of the way. It was written while the public testnet facilitator was failing every settlement with `invalid_exact_evm_transaction_failed` (the chain simulation passed; the facilitator could not submit), and it pinned the problem down in one run.
+
+## Limitations
+
+- **No reconciliation against the chain yet.** Two cases end up unresolved for the same reason. Some facilitators return `invalid_exact_evm_transaction_failed` even when the transfer was broadcast, and the Meter treats every `success: false` as final. And a crash between settlement and recording leaves the payment flagged "needs reconciliation" (409). Both should be resolved by reading the chain (`authorizationState(payer, nonce)` or the transfer event).
+- **The ledger's head hash isn't anchored outside the database.** The chain catches partial edits, but not entries cut off the end, and anyone with write access to the database can recompute every hash. Next step: publish or sign the head hash periodically.
+- **Testnet only**, using the free x402.org facilitator; mainnet would use a paid facilitator (e.g. Coinbase CDP).
+- **Tests** are currently runnable scripts (`agent/selfcheck.ts`, `agent/demo.ts`); the end-to-end scenarios (replays, concurrent retries, a second agent reusing a payment, ledger tampering) are being moved to `vitest` with a mock facilitator.
+- The key directory doesn't sign its own responses yet (required to register a verified bot with Cloudflare).
+
+## Next steps
+
+- `vitest` suite + GitHub Actions; deploy both Workers on the free tier
+- Chain reconciliation for ambiguous settlements
+- Anchor the ledger head: publish or sign it periodically
+- Deferred / batch settlement (charge per crawl, settle daily), as in Cloudflare's pay-per-crawl proposal
+- Per-agent rate limiting keyed on the verified `keyid`
+- Sharded Meters for throughput
+
+## License
+
+MIT
